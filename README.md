@@ -50,6 +50,54 @@ Every record comes back with `Source`, `FetchedAt`, `ObservedAt`,
 Runnable version: `go run ./examples/multisource` (uses a local test server, no
 network needed).
 
+## Resilience
+
+```go
+m := feedmux.New(sources,
+    feedmux.WithBreaker("defillama", 5, 30*time.Second),   // stop calling a dead source
+    feedmux.WithTokenBucket("defillama", 10, 0.083),       // shape the traffic
+    feedmux.WithBudget("defillama", 300, time.Hour),       // stay inside the quota
+)
+
+m.BreakerState("defillama")   // closed | open | half-open
+m.BucketTokens("defillama")   // remaining burst
+```
+
+**Circuit breaker.** Retries help with a blip and hurt during an outage: each
+one adds load to something already struggling while the caller waits through
+timeouts for an answer that is not coming. After N consecutive failures the
+circuit opens and fails fast, then lets exactly *one* trial request through
+after the cooldown — recovery should not arrive as another herd either.
+
+Budget exhaustion never opens the circuit. Running out of quota is our own
+doing, not the provider failing, and counting it would take down a healthy
+source.
+
+**Token bucket alongside the fixed window.** The two answer different questions.
+A fixed window matches how providers publish limits ("300/hour"), which keeps
+you inside the quota. A bucket controls the *shape* of traffic, which keeps you
+from being throttled — a fixed window happily lets all 300 leave in the first
+second.
+
+**Request collapsing.** Concurrent identical queries become one upstream call.
+Without it, a cache expiring under load sends one request per waiting
+goroutine, aimed at a provider that is already rate limiting you.
+
+## Disk cache
+
+```go
+fc, _ := feedmux.NewFileCache("/var/cache/feedmux")
+m := feedmux.New(sources, feedmux.WithCache(fc, 5*time.Minute))
+```
+
+Survives a restart, so a redeploy does not start cold and spend quota
+re-fetching what it already had. One JSON file per key, no index and no
+background thread — inspectable with `ls` and `cat`, which for an ingestion
+cache is worth more than throughput. Writes go through a temp file and a rename,
+so a crash mid-write leaves the previous entry intact. A corrupt entry reads as
+a miss rather than an error: the cache is an optimization, and failing a fetch
+because a cache file was truncated turns a recoverable situation into an outage.
+
 ## Decisions worth knowing
 
 **A failing source does not fail the call.** Partial data with known provenance
@@ -85,10 +133,9 @@ so call `Purge()` on your own schedule.
 
 ## Roadmap
 
-- pluggable cache backends (disk, Redis)
-- token-bucket budget alongside the fixed window
-- circuit breaker per source
+- Redis cache backend
 - JSON-RPC source helper for chain reads
+- per-source metrics hooks (Prometheus-shaped, without the dependency)
 
 ## License
 

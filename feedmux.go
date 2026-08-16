@@ -16,6 +16,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/cleatonxyz/feedmux/internal/singleflight"
 )
 
 var (
@@ -60,10 +62,14 @@ type Source interface {
 
 // Mux fans a query out across sources and merges the results.
 type Mux struct {
-	sources []Source
-	limits  map[string]*budget
-	cache   Cache
-	ttl     time.Duration
+	sources  []Source
+	limits   map[string]*budget
+	breakers map[string]*Breaker
+	buckets  map[string]*TokenBucket
+	cache    Cache
+	ttl      time.Duration
+	// flight collapses concurrent identical fetches into one upstream call.
+	flight singleflight.Group[[]Record]
 	// Merge decides which record wins when several sources answer for the same
 	// key. Defaults to first-source-wins in registration order.
 	Merge func(existing, candidate Record) Record
@@ -186,27 +192,72 @@ func (m *Mux) fetchOne(ctx context.Context, src Source, query string) ([]Record,
 		}
 	}
 
-	if b := m.budgetFor(src.Name()); b != nil {
-		if !b.take() {
-			return nil, fmt.Errorf("%w: source %s", ErrBudgetExhausted, src.Name())
-		}
+	// The circuit is checked before the budget: a source that is down should
+	// not spend quota discovering that again.
+	breaker := m.breakerFor(src.Name())
+	if breaker != nil && !breaker.Allow() {
+		return nil, openCircuitError(src.Name(), breaker)
 	}
 
-	recs, err := src.Fetch(ctx, query)
+	// Collapse concurrent identical fetches. Without this, a cache expiring
+	// under load sends one request per waiting goroutine — the thundering herd,
+	// aimed at a provider that is already rate limiting us.
+	recs, err, shared := m.flight.Do(cacheKey, func() ([]Record, error) {
+		if b := m.budgetFor(src.Name()); b != nil {
+			if !b.take() {
+				return nil, fmt.Errorf("%w: source %s", ErrBudgetExhausted, src.Name())
+			}
+		}
+		if tb := m.bucketFor(src.Name()); tb != nil {
+			if !tb.Allow() {
+				return nil, fmt.Errorf("%w: source %s is over its burst rate, retry in %s",
+					ErrBudgetExhausted, src.Name(), tb.Delay())
+			}
+		}
+		out, err := src.Fetch(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		for i := range out {
+			if out[i].Source == "" {
+				out[i].Source = src.Name()
+			}
+			if out[i].FetchedAt.IsZero() {
+				out[i].FetchedAt = now
+			}
+		}
+		if m.cache != nil && m.ttl > 0 {
+			m.cache.Set(cacheKey, out, m.ttl)
+		}
+		return out, nil
+	})
+
+	if breaker != nil {
+		// A shared result reflects somebody else's call, so it must not move
+		// this breaker a second time for the same upstream request.
+		if !shared {
+			if err != nil && !errors.Is(err, ErrBudgetExhausted) {
+				// Budget exhaustion is our own doing, not the provider failing;
+				// counting it would open the circuit on a healthy source.
+				breaker.Failure()
+			} else if err == nil {
+				breaker.Success()
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
-	for i := range recs {
-		if recs[i].Source == "" {
-			recs[i].Source = src.Name()
+	// Every caller after the first is reading a shared result, which is a cache
+	// hit in all but name.
+	if shared {
+		out := make([]Record, len(recs))
+		copy(out, recs)
+		for i := range out {
+			out[i].Cached = true
 		}
-		if recs[i].FetchedAt.IsZero() {
-			recs[i].FetchedAt = now
-		}
-	}
-	if m.cache != nil && m.ttl > 0 {
-		m.cache.Set(cacheKey, recs, m.ttl)
+		return out, nil
 	}
 	return recs, nil
 }
